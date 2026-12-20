@@ -13,7 +13,7 @@ func GetPhysicalInterfaces() []string {
 		return nil
 	}
 	// 虚拟网卡前缀/名称黑名单
-	virtualPrefixes := []string{"docker", "veth", "br-", "virbr", "tun", "tap", "lvtap", "cali", "flannel", "cilium", "kube-", "cni-", "vxlan", "wg", "ip6tnl", "sit"}
+	virtualPrefixes := []string{"docker", "veth", "br-", "virbr", "tun", "rlt", "tap", "lvtap", "cali", "flannel", "cilium", "kube-", "cni-", "vxlan", "wg", "ip6tnl", "sit"}
 	virtualExact := map[string]bool{"lo": true}
 
 	var ifaces []string
