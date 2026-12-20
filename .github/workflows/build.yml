@@ -12,12 +12,37 @@ permissions:
 
 jobs:
   build-linux-amd64:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
+      # 1. 构建前端
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: yarn
+          cache-dependency-path: web/yarn.lock
+
+      - name: Build Web UI
+        working-directory: web
+        run: |
+          yarn install --frozen-lockfile
+          yarn run build
+
+      # 2. 将前端文件复制到 Go embed 目录
+      - name: Prepare embedded UI
+        run: |
+          rm -rf server/ui
+          mkdir -p server/ui
+          cp -r web/ui/. server/ui/
+
+          echo "UI files:"
+          find server/ui -maxdepth 2 -type f | head -30
+
+      # 3. Go 编译环境
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
@@ -29,40 +54,23 @@ jobs:
         working-directory: server
         run: go mod download
 
+      # 4. 编译 Linux AMD64
       - name: Build RemLink
         working-directory: server
-        shell: bash
         run: |
-          set -euo pipefail
+          set -e
 
-          mkdir -p ../dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+          go build \
+            -trimpath \
+            -ldflags="-s -w" \
+            -o ../dist/remlink-linux-amd64 .
 
-          mapfile -t packages < <(
-            go list -f '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' ./... |
-            sed '/^$/d'
-          )
-
-          if [ "${#packages[@]}" -eq 0 ]; then
-            echo "ERROR: No main package found"
-            exit 1
-          fi
-
-          for pkg in "${packages[@]}"; do
-            name="$(basename "$pkg")"
-            echo "Building: $pkg"
-
-            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
-              go build \
-              -trimpath \
-              -ldflags="-s -w" \
-              -o "../dist/${name}-linux-amd64" \
-              "$pkg"
-          done
-
+      # 5. 上传编译结果
       - name: Upload binaries
         uses: actions/upload-artifact@v4
         with:
           name: RemLink-linux-amd64
-          path: dist/*
+          path: dist/remlink-linux-amd64
           if-no-files-found: error
           retention-days: 30
