@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - "TUN类型接口名-rlt"
+
   workflow_dispatch:
 
 permissions:
@@ -12,72 +13,174 @@ permissions:
 
 jobs:
   release:
-    name: Build and Publish
+    name: Build and Publish RLT
     runs-on: ubuntu-24.04
 
     steps:
+      # 1. 获取源码
       - name: Checkout source
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      # 构建前端
+      # 2. 配置 Node.js
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
+      # 3. 编译前端
       - name: Build Web UI
         working-directory: web
         run: |
+          set -e
           corepack enable
           yarn install --frozen-lockfile
           yarn run build
 
-      # 准备 Go embed 文件
-      - name: Prepare UI
+      # 4. 准备 Go Embed 前端文件
+      - name: Prepare embedded UI
         run: |
+          set -e
           test -d web/ui
+
           rm -rf server/ui
           mkdir -p server/ui
           cp -r web/ui/. server/ui/
+
           test -f server/ui/index.html
 
-      # 配置 Go
+          echo "Web UI files:"
+          find server/ui -maxdepth 2 -type f | head -30
+
+      # 5. 配置 Go 1.26.11
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: server/go.mod
+          go-version: "1.26.11"
           cache: true
           cache-dependency-path: server/go.sum
 
-      # 编译程序
-      - name: Build Linux AMD64 and ARM64
+      # 6. 读取 version 文件
+      - name: Read version
+        id: version
+        shell: bash
         run: |
-          set -e
+          set -euo pipefail
+
+          VERSION="$(tr -d '[:space:]' < version)"
+
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version: $VERSION"
+            exit 1
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          echo "================================"
+          echo "RemLink RLT Version: $VERSION"
+          echo "Release Tag: rlt-build-$VERSION"
+          echo "================================"
+
+      # 7. 下载 Go 依赖
+      - name: Download Go dependencies
+        working-directory: server
+        run: |
+          go mod download
+
+      # 8. 编译 AMD64 和 ARM64
+      - name: Build Linux AMD64 and ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          VERSION="${{ steps.version.outputs.version }}"
+          COMMIT="$(git rev-parse HEAD)"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
           mkdir -p dist
 
           for ARCH in amd64 arm64; do
+            echo "================================"
+            echo "Building Linux $ARCH"
+            echo "================================"
+
             (
               cd server
-              CGO_ENABLED=0 GOOS=linux GOARCH=$ARCH \
-                go build -trimpath -ldflags="-s -w" \
-                -o ../dist/remlink-linux-$ARCH .
+
+              CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" \
+                go build \
+                  -v \
+                  -trimpath \
+                  -ldflags="-s -w -X main.appVer=$VERSION -X main.commitId=$COMMIT -X main.buildDate=$BUILD_DATE" \
+                  -o "../dist/remlink-linux-$ARCH" .
             )
+
+            ls -lh "dist/remlink-linux-$ARCH"
           done
 
-      # 发布 GitHub Release
+      # 9. 使用 Alpine UPX 压缩
+      # 与原作者 docker/init_build.sh 保持一致
+      - name: Compress binaries with UPX
+        run: |
+          set -euo pipefail
+
+          docker run --rm \
+            -v "$PWD/dist:/dist" \
+            alpine:3.22 \
+            sh -c '
+              set -e
+              apk add --no-cache upx
+              upx --best /dist/remlink-linux-amd64
+              upx --best /dist/remlink-linux-arm64
+            '
+
+          echo "Compressed binary sizes:"
+          ls -lh dist/
+
+      # 10. 检查编译产物
+      - name: Verify binaries
+        run: |
+          set -e
+
+          test -s dist/remlink-linux-amd64
+          test -s dist/remlink-linux-arm64
+
+          file dist/remlink-linux-amd64
+          file dist/remlink-linux-arm64
+
+      # 11. 发布 GitHub Release
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: "rlt-build-${{ steps.version.outputs.version }}"
           target_commitish: ${{ github.sha }}
-          name: "RemLink RLT Build ${{ github.run_number }}"
+
+          name: "RemLink RLT Build ${{ steps.version.outputs.version }}"
+
           body: |
-            Automatic build from branch:
-            TUN类型接口名-rlt
+            RemLink RLT Internal Test Release
+
+            Version: rlt-build-${{ steps.version.outputs.version }}
+
+            Branch: TUN类型接口名-rlt
 
             Commit: ${{ github.sha }}
+
+            Build:
+            - Linux AMD64
+            - Linux ARM64
+
+            Compression:
+            - UPX --best
+            - CGO_ENABLED=0
+            - Go linker -s -w
+
           files: |
             dist/remlink-linux-amd64
             dist/remlink-linux-arm64
+
           fail_on_unmatched_files: true
-          make_latest: true
+          prerelease: true
+          make_latest: false
+          overwrite_files: true
