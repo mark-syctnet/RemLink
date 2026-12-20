@@ -1,0 +1,68 @@
+
+name: Build RemLink
+
+on:
+  push:
+    branches:
+      - "TUN类型接口名-rlt"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-amd64:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: server/go.mod
+          cache: true
+          cache-dependency-path: server/go.sum
+
+      - name: Download dependencies
+        working-directory: server
+        run: go mod download
+
+      - name: Build RemLink
+        working-directory: server
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p ../dist
+
+          mapfile -t packages < <(
+            go list -f '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' ./... |
+            sed '/^$/d'
+          )
+
+          if [ "${#packages[@]}" -eq 0 ]; then
+            echo "ERROR: No main package found"
+            exit 1
+          fi
+
+          for pkg in "${packages[@]}"; do
+            name="$(basename "$pkg")"
+            echo "Building: $pkg"
+
+            CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
+              go build \
+              -trimpath \
+              -ldflags="-s -w" \
+              -o "../dist/${name}-linux-amd64" \
+              "$pkg"
+          done
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: RemLink-linux-amd64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
