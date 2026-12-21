@@ -14,12 +14,26 @@ import (
 	"github.com/wsczx/remlink/pkg/utils"
 )
 
-func TestTun(fw session.Firewall) error {
-	cfg := water.Config{
-		DeviceType: water.TUN,
-	}
+const tunInterfaceNamePattern = "rlt%d"
 
-	ifce, err := water.New(cfg)
+// newTUNInterface asks the Linux kernel to allocate a unique rlt-prefixed TUN
+// name. The %d pattern is resolved atomically by TUNSETIFF, so concurrent
+// sessions cannot select the same interface name.
+func tunConfig() water.Config {
+	return water.Config{
+ 		DeviceType: water.TUN,
+		PlatformSpecificParams: water.PlatformSpecificParams{
+			Name: tunInterfaceNamePattern,
+		},
+ 	}
+}
+
+func newTUNInterface() (*water.Interface, error) {
+	return water.New(tunConfig())
+}
+
+func TestTun(fw session.Firewall) error {
+	ifce, err := newTUNInterface()
 	if err != nil {
 		return fmt.Errorf("open tun err: %w", err)
 	}
@@ -88,11 +102,7 @@ func TestTun(fw session.Firewall) error {
 
 // 创建tun网卡
 func LinkTun(sessions *session.SessionManager, cSess *session.ConnSession) error {
-	cfg := water.Config{
-		DeviceType: water.TUN,
-	}
-
-	ifce, err := water.New(cfg)
+	ifce, err := newTUNInterface()
 	if err != nil {
 		base.Error(err)
 		return err
