@@ -1,177 +1,135 @@
-name: release
+name: RemLink RLT Build and Release
 
+# 只监听本分支，不影响 main
 on:
   push:
-    tags:
-      - "v*"
-  workflow_dispatch:
-    inputs:
-      build_tag:
-        description: "Tag to build（留空则从触发事件的 ref 构建）"
-        required: false
-        default: ""
-      enable_latest_tag:
-        description: "是否为 docker 镜像打 latest 标签"
-        required: false
-        type: boolean
-        default: false
+    branches:
+      - tun-type-rlt
+    # 可选：只有 version 文件或代码变更时才发版，减少噪音
+    # paths:
+    #   - 'version'
+    #   - 'server/**'
+    #   - 'web/**'
+    #   - '.github/workflows/release-rlt.yml'
+
+  workflow_dispatch:   # 手动点一下也能发
 
 permissions:
-  contents: write
+  contents: write      # 创建 tag + Release 需要
 
 jobs:
-  Build:
-    name: build-binary
+  release:
+    name: Build and Publish RLT
     runs-on: ubuntu-24.04
-    env:
-      TZ: Asia/Shanghai
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          ref: ${{ github.event.inputs.build_tag || github.ref_name }}
 
-      - uses: actions/setup-node@v5
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: "yarn"
-          cache-dependency-path: "web/yarn.lock"
-      - name: Build web
+
+      - name: Build Web UI
         working-directory: web
         run: |
+          set -e
+          corepack enable
           yarn install --frozen-lockfile
           yarn run build
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v4
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+      - name: Prepare embedded UI
+        run: |
+          set -e
+          test -d web/ui
+          rm -rf server/ui
+          mkdir -p server/ui
+          cp -r web/ui/. server/ui/
+          test -f server/ui/index.html
 
-      - name: Login to Docker Hub
-        uses: docker/login-action@v4
+      - name: Setup Go
+        uses: actions/setup-go@v5
         with:
-          username: wsczx
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
+          go-version: "1.26.11"   # 按你项目实际改
+          cache: true
+          cache-dependency-path: server/go.sum
 
-      - name: Pre bash
+      - name: Read version
+        id: version
         shell: bash
         run: |
-          appVer=`cat version`
-          commitId=`git rev-parse HEAD`
-          echo "APP_VER=$appVer" >> $GITHUB_ENV
-          echo "commitId=$commitId" >> $GITHUB_ENV
+          set -euo pipefail
+          VERSION="$(tr -d '[:space:]' < version)"
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version: $VERSION"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=rlt-build-$VERSION" >> "$GITHUB_OUTPUT"
 
-      - name: Extract changelog for current version
-        id: changelog
+      - name: Download Go dependencies
+        working-directory: server
+        run: go mod download
+
+      - name: Build Linux AMD64 and ARM64
         shell: bash
         run: |
-          ver="${{ env.APP_VER }}"
-          # 去掉可能的 v 前缀
-          ver="${ver#v}"
-          section=$(awk -v ver="v$ver" '
-            BEGIN { found=0 }
-            /^## / { found=0 }
-            $0 == "## " ver { found=1; next }
-            /^## / && found { exit }
-            found { print }
-          ' CHANGELOG.md)
-          # 尝试不带 v 前缀匹配
-          if [ -z "$section" ]; then
-            section=$(awk -v ver="$ver" '
-              BEGIN { found=0 }
-              /^## / { found=0 }
-              $0 == "## " ver { found=1; next }
-              /^## / && found { exit }
-              found { print }
-            ' CHANGELOG.md)
-          fi
-          # 去掉首尾空行
-          section=$(printf "%s\n" "$section" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}' | sed '/./,$!d')
-          if [ -z "$section" ]; then
-            section="RemLink v${ver} 发布"
-          fi
-          echo "body<<EOF" >> $GITHUB_OUTPUT
-          echo "$section" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
-
-      - name: Build and push docker image
-        uses: docker/build-push-action@v6
-        with:
-          push: true
-          cache-from: type=gha,scope=remlink
-          cache-to: type=gha,mode=max,scope=remlink
-          context: .
-          file: ./docker/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          build-args: |
-            appVer=${{ env.APP_VER }}
-            commitId=${{ env.commitId }}
-          tags: |
-            wsczx/remlink:${{ env.APP_VER }}
-            ${{ (github.event_name == 'push' || github.event.inputs.enable_latest_tag == true || github.event.inputs.enable_latest_tag == 'true') && 'wsczx/remlink:latest' || '' }}
-
-      - name: Build deploy binary (extract from image)
-        shell: bash
-        run: bash scripts/release.sh
-
-      - name: Release to GitHub (wsczx/RemLink)
-        uses: ncipollo/release-action@v1
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          owner: wsczx
-          repo: RemLink
-          tag: v${{ env.APP_VER }}
-          name: RemLink v${{ env.APP_VER }}
-          artifacts: artifact-dist/*
-          allowUpdates: true
-          replacesArtifacts: true
-          removeArtifacts: true
-          body: ${{ steps.changelog.outputs.body }}
-
-      # 同步 Release 到 Gitee 镜像
-      # 未配置 GITEE_TOKEN secret 时自动跳过
-      - name: Sync release to Gitee mirror
-        env:
-          GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-          CHANGELOG_BODY: ${{ steps.changelog.outputs.body }}
-          REL_VER: ${{ env.APP_VER }}
-          REL_COMMIT: ${{ env.commitId }}
-        shell: bash
-        run: |
-          set -uo pipefail
-          if [ -z "${GITEE_TOKEN:-}" ]; then
-            echo "提示：未配置 GITEE_TOKEN secret，跳过 Gitee 镜像同步"
-            exit 0
-          fi
-          REPO="wsczx/RemLink"
-          GITEE_API="https://gitee.com/api/v5/repos/${REPO}"
-          TAG="v${REL_VER}"
-          echo "$CHANGELOG_BODY" > /tmp/gitee_body.md
-
-          # 删除同名旧 release
-          old_id=$(curl -s "${GITEE_API}/releases/tags/${TAG}?access_token=${GITEE_TOKEN}" \
-            | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2 || true)
-          if [ -n "$old_id" ]; then
-            curl -s -X DELETE "${GITEE_API}/releases/${old_id}?access_token=${GITEE_TOKEN}" >/dev/null || true
-          fi
-
-          # 建 release（tag 不存在时 Gitee 会基于 target_commitish 自动打 tag）
-          resp=$(curl -s -X POST "${GITEE_API}/releases" \
-            -d "access_token=${GITEE_TOKEN}" \
-            -d "target_commitish=${REL_COMMIT}" \
-            --data-urlencode "tag_name=${TAG}" \
-            --data-urlencode "name=RemLink v${REL_VER}" \
-            --data-urlencode "body@/tmp/gitee_body.md")
-          release_id=$(echo "$resp" | grep -o '"id":[0-9]*' | head -1 | cut -d: -f2 || true)
-
-          if [ -z "$release_id" ]; then
-            echo "警告：Gitee release 创建失败，跳过镜像同步。响应: $resp"
-            exit 0
-          fi
-
-          shopt -s nullglob
-          for f in artifact-dist/*; do
-            echo "    上传 $(basename "$f") 到 Gitee..."
-            curl -sf -X POST "${GITEE_API}/releases/${release_id}/attach_files?access_token=${GITEE_TOKEN}" \
-              -F "file=@${f}" >/dev/null || echo "警告：$(basename "$f") 上传 Gitee 失败"
+          set -euo pipefail
+          VERSION="${{ steps.version.outputs.version }}"
+          COMMIT="$(git rev-parse HEAD)"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          mkdir -p dist
+          for ARCH in amd64 arm64; do
+            (
+              cd server
+              CGO_ENABLED=0 GOOS=linux GOARCH="$ARCH" \
+                go build -v -trimpath \
+                  -ldflags="-s -w -X main.appVer=$VERSION -X main.commitId=$COMMIT -X main.buildDate=$BUILD_DATE" \
+                  -o "../dist/remlink-linux-$ARCH" .
+            )
           done
-          echo "==> Gitee 镜像: https://gitee.com/${REPO}/releases/tag/${TAG}"
+
+      - name: Compress binaries with UPX
+        run: |
+          set -euo pipefail
+          docker run --rm -v "$PWD/dist:/dist" alpine:3.22 sh -c '
+            set -e
+            apk add --no-cache upx
+            upx --best /dist/remlink-linux-amd64
+            upx --best /dist/remlink-linux-arm64
+          '
+
+      - name: Verify binaries
+        run: |
+          test -s dist/remlink-linux-amd64
+          test -s dist/remlink-linux-arm64
+          file dist/remlink-linux-amd64
+          file dist/remlink-linux-arm64
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          # 独立 tag，避免和 main 的 v* 冲突
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: "RemLink RLT Build ${{ steps.version.outputs.version }}"
+          body: |
+            RemLink RLT Internal Test Release
+
+            - Version: `${{ steps.version.outputs.tag }}`
+            - Branch: `tun-type-rlt`
+            - Commit: `${{ github.sha }}`
+
+            Artifacts:
+            - remlink-linux-amd64
+            - remlink-linux-arm64
+          files: |
+            dist/remlink-linux-amd64
+            dist/remlink-linux-arm64
+          fail_on_unmatched_files: true
+          prerelease: true          # 标记为预发布，不抢 Latest
+          make_latest: false
+          overwrite_files: true     # 同 version 重复推可覆盖附件
